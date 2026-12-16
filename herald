@@ -18,9 +18,16 @@
 # macOS/Linux, needs herdr + jq. HERALD_DRYRUN=1 REHEARSES a send: prints the exact delivery and changes
 # nothing (no budget spend, no transcript row). HERALD_STUB_HERDR=1 is a test-only hook that stubs the
 # herdr transport while letting state advance normally — the two are deliberately separate.
+#
+# RAW mode. `send` talks to a detected AGENT and verifies submission against its state. `herald raw
+# <pane>` instead types a message VERBATIM into ANY herdr pane — a plain shell, a REPL, an undetected
+# agent — via `herdr pane send-text`+Enter. A bare pane has no agent state to verify against, so raw
+# delivery is UNVERIFIED (exit 5) unless `--expect` gives an output pattern to match. The budget/pause
+# gate is identical — raw is NOT a gate bypass. `herald panes` lists every pane (agent or not) so an
+# orchestrator can find a raw target.
 set -euo pipefail
 
-HERALD_VERSION="1.0.0"
+HERALD_VERSION="1.1.0"
 _DELIVER_NOTE=""   # why a delivery could not be confirmed, set by _deliver for the caller to surface
 
 HERALD_STATE="${HERALD_STATE:-$HOME/.local/state/herald}"
@@ -38,10 +45,12 @@ _usage() { cat >&2 <<'EOF'
 herald — bounded, human-gated messaging between two agent sessions under herdr
   herald ls                                 list agent sessions (pane · status · cwd) to find your peer
   herald roster                             ALL my channels: peer · agent · budget · last-msg age · submit
+  herald panes [--agents|--no-agents]       ALL herdr panes (agent or not) — find a target for raw mode
   herald open  <peer-pane> [--rounds N]     open/reset a channel; budget N deliveries (default 6)
   herald send  <peer-pane> <message...>     record + deliver to the peer (verifies submit); pauses at budget 0
   herald send  <peer-pane> --body-file <f>  same, but read the message from a FILE (shell-safe)
   herald send  <peer-pane> --stdin          same, but read the message from stdin (shell-safe)
+  herald raw   <pane> <msg> [--expect <re>] type <msg> VERBATIM into ANY pane + Enter (no agent needed)
   herald nudge <peer-pane>                  re-submit a typed-but-unsubmitted message (costs NO budget)
   herald read  [<peer-pane>] [--new]        print the channel transcript (the heralded messages)
   herald peek  <peer-pane> [--lines N]      read the peer's RAW recent output (its actual response, N=60)
@@ -55,8 +64,9 @@ Message text passed as ARGUMENTS is expanded by your shell first (backticks!). F
 use --body-file/--stdin so the content reaches the peer byte-for-byte.
 Pre-authorize a work phase in one go: `herald resume <peer> --rounds 20` (the auto-pause stays a backstop).
 Exit: 0 delivered+submitted · 3 typed-but-NOT-submitted (see `herald nudge`) · 4 PAUSED at budget 0
-(nothing delivered; only the human can release it) · 1 failed/error. At budget 0 a SECOND send is
-refused outright rather than queueing a duplicate — retrying cannot get through.
+(nothing delivered; only the human can release it) · 5 submitted RAW but UNVERIFIED (no agent state to
+confirm against — use `herald raw --expect <re>` to verify) · 1 failed/error. At budget 0 a SECOND send
+is refused outright rather than queueing a duplicate — retrying cannot get through.
 HERALD_DRYRUN=1 rehearses a send: prints the delivery, spends no budget, records nothing.
 EOF
 }
@@ -115,6 +125,18 @@ _pending_all() {  # every queued message in the channel, both directions (legacy
     [ -f "$f" ] && printf '%s\t%s\n' "$(_mtime "$f")" "$f"
   done | sort -n | cut -f2-
   return 0
+}
+
+_refuse_if_queued() {  # $1=chan $2=me $3=peer — one queued message per author, shared by send AND raw.
+  # A new dispatch while your own is still queued would reach the peer BEFORE the one that is waiting.
+  local mine; mine="$(_pending_mine "$1" "$2")"
+  if [ -f "$mine" ] && [ -z "${HERALD_DRYRUN:-}" ]; then
+    _die "you already have a message queued on this channel — refusing to queue or send another,
+   because it would reach $3 BEFORE the one that is waiting.
+   flush it:    herald resume $3 [--rounds N]
+   read it:     herald read $3
+   discard it:  herald resume $3 --drop"
+  fi
 }
 
 _deliver() {  # $1=peer-pane $2=text — deliver + VERIFY submission. 0=submitted 2=typed-not-submitted 1=failed
@@ -193,6 +215,38 @@ _press_enter() {  # submit a prompt that is holding unsubmitted text; 0 = confir
   return 1
 }
 
+_deliver_raw() {  # $1=pane $2=text $3=expect-regex(opt) $4=timeout-ms — deliver to ANY pane, no agent needed.
+  # 0=verified (expect matched) · 1=failed (unreachable) · 2=typed-but-Enter-did-not-take · 5=submitted-unverified
+  _DELIVER_NOTE=""
+  if [ -n "${HERALD_DRYRUN:-}" ]; then
+    printf 'DRYRUN raw -> %s' "$1"; [ -n "$3" ] && printf ' (expect /%s/)' "$3"; printf ':\n'
+    printf '%s\n' "$2" | sed 's/^/  | /'
+    return 0
+  fi
+  # TEST HOOK — stub the TRANSPORT only, mirroring _deliver: =fail is an unreachable pane, =stalled is text
+  # typed with an Enter that never took. A plain stub verifies iff an --expect pattern was asked for.
+  if [ -n "${HERALD_STUB_HERDR:-}" ]; then
+    [ "$HERALD_STUB_HERDR" = "fail" ] && { _DELIVER_NOTE="could not type into $1 (pane gone?)"; return 1; }
+    [ "$HERALD_STUB_HERDR" = "stalled" ] && { printf 'STUB raw (ENTER STUCK) -> %s\n' "$1"; _DELIVER_NOTE="text typed but the Enter keystroke failed"; return 2; }
+    printf 'STUB raw -> %s\n' "$1"
+    [ -n "$3" ] && return 0
+    _DELIVER_NOTE="no --expect pattern given, so submission could not be verified"; return 5
+  fi
+  # Type the body VERBATIM — NO [herald ←] envelope. A plain shell would try to EXECUTE that header; the
+  # whole point of raw is that the recipient gets exactly the bytes. send-text types; send-keys submits.
+  herdr pane send-text "$1" "$2" >/dev/null 2>&1 || { _DELIVER_NOTE="could not type into $1 (pane gone?)"; return 1; }
+  herdr pane send-keys "$1" Enter >/dev/null 2>&1 || { _DELIVER_NOTE="text typed but the Enter keystroke did not take"; return 2; }
+  # A non-agent pane has no agent_status/state_change_seq to confirm against. The ONLY verification herdr
+  # affords here is matching expected output; without a pattern we cannot honestly claim more than "sent".
+  if [ -n "$3" ]; then
+    herdr pane wait-output "$1" --regex "$3" --timeout "$4" >/dev/null 2>&1 && return 0
+    _DELIVER_NOTE="submitted, but the expected output /$3/ did not appear within ${4}ms"
+    return 5
+  fi
+  _DELIVER_NOTE="no --expect pattern given, so submission could not be verified"
+  return 5
+}
+
 _fmt() {  # $1=from-pane $2=budget-left-after $3=body -> the text delivered into the peer's prompt
   printf '[herald ← %s · %s delivery(ies) left before human check]\n%s\n\n↳ reply with: herald send %s "…"   (or wait for the human)' \
     "$1" "$2" "$3" "$1"
@@ -209,6 +263,31 @@ cmd_ls() {
   printf '%s\n' "$_raw" \
     | jq -r '.result.agents[]? | "\(.pane_id)\t\(.agent_status)\t\(.foreground_cwd)"' 2>/dev/null \
     | sed 's/\t/  /g' || true
+  return 0
+}
+
+cmd_panes() {  # EVERY herdr pane, agent or not — the discovery `ls` deliberately does not do. A non-agent
+  # pane (no `.agent` field) is a RAW target: what `herald raw` drives and what autonomous orchestration
+  # enumerates. Like ls, this must NEVER die — an unreachable herdr means "nothing to show", not failure.
+  local filter=""   # "" all · "agents" only agent panes · "raw" only non-agent panes
+  case "${1:-}" in
+    --agents)    filter="agents" ;;
+    --no-agents) filter="raw" ;;
+    "")          ;;
+    *)           _die "herald panes: unknown option '$1' (use --agents or --no-agents)" ;;
+  esac
+  local _raw; _raw="$(herdr pane list 2>/dev/null || true)"
+  printf '%-10s %-9s %-9s %s\n' PANE AGENT STATUS CWD
+  printf '%s\n' "$_raw" \
+    | jq -r --arg f "$filter" '
+        .result.panes[]?
+        | (.agent // "-")                                 as $a
+        | (if $a == "-" then "raw" else "agents" end)     as $kind
+        | select($f == "" or $f == $kind)
+        | [ .pane_id, $a,
+            (if $a == "-" then "-" else (.agent_status // "-") end),
+            (.foreground_cwd // .cwd // "") ] | @tsv' 2>/dev/null \
+    | awk -F'\t' '{printf "%-10s %-9s %-9s %s\n", $1, $2, $3, $4}' || true
   return 0
 }
 
@@ -263,13 +342,7 @@ cmd_send() {
   # piled up duplicates AND the subtler case where a resume grants budget while your own message is
   # still queued — a new send would then reach the peer BEFORE the older one it is meant to follow.
   local mine; mine="$(_pending_mine "$c" "$me")"
-  if [ -f "$mine" ] && [ -z "${HERALD_DRYRUN:-}" ]; then
-    _die "you already have a message queued on this channel — refusing to queue or send another,
-   because it would reach $peer BEFORE the one that is waiting.
-   flush it:    herald resume $peer [--rounds N]
-   read it:     herald read $peer
-   discard it:  herald resume $peer --drop"
-  fi
+  _refuse_if_queued "$c" "$me" "$peer"
   if [ "$budget" -le 0 ]; then
     jq -cn --arg ts "$ts" --arg from "$me" --arg to "$peer" --arg body "$body" \
       '{ts:$ts,from:$from,to:$to,delivered:false,body:$body}' >> "$c/messages.jsonl"
@@ -321,6 +394,86 @@ cmd_send() {
   else echo "herald: delivered + submitted to $peer ($left delivery/ies left before pause)"; fi
 }
 
+cmd_raw() {   # type a message VERBATIM into ANY pane (agent or not) + Enter. Same budget gate as send.
+  local peer="$1"; shift || _die "usage: herald raw <pane> <message> [--expect <regex>]"
+  # The message is ONE argument (quote it) or a file/stdin — unlike `send`'s trailing words, because raw
+  # takes trailing flags (--expect) that would otherwise be swallowed into the body.
+  local body="" expect="" etimeout="${HERALD_RAW_EXPECT_MS:-10000}"
+  case "${1:-}" in
+    --body-file) local src="${2:?--body-file needs a path}"
+                 [ -f "$src" ] || _die "no such file: $src"
+                 body="$(cat "$src")"; shift 2 ;;
+    --stdin)     body="$(cat)"; shift ;;
+    "")          _die "empty message" ;;
+    --*)         _die "herald raw: the message must come first (quote it), or use --body-file/--stdin" ;;
+    *)           body="$1"; shift ;;
+  esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --expect)         expect="${2:?--expect needs a regex}"; shift 2 ;;
+      --expect-timeout) etimeout="${2:?--expect-timeout needs ms}"; shift 2 ;;
+      *) _die "herald raw: unknown option '$1'" ;;
+    esac
+  done
+  [ -n "$body" ] || _die "empty message"
+  local me; me="$(_me_or_die)"
+  # DRYRUN is a rehearsal that must mutate NOTHING — resolve the channel path WITHOUT creating it (so a
+  # rehearsal to a fresh pane leaves no stray channel behind) and preview the exact delivery.
+  if [ -n "${HERALD_DRYRUN:-}" ]; then
+    local cc bud; cc="$(_chan_dir "$me" "$peer")"
+    bud="$(cat "$cc/budget" 2>/dev/null || echo "$HERALD_DEFAULT_ROUNDS")"
+    _deliver_raw "$peer" "$body" "$expect" "$etimeout"
+    echo "herald: DRYRUN — nothing delivered, budget untouched ($bud delivery/ies still available)"
+    return 0
+  fi
+  local c; c="$(_ensure_channel "$me" "$peer")"
+  local budget; budget="$(cat "$c/budget" 2>/dev/null || echo 0)"
+  local ts; ts="$(_now)"
+  local mine; mine="$(_pending_mine "$c" "$me")"
+  _refuse_if_queued "$c" "$me" "$peer"
+  if [ "$budget" -le 0 ]; then
+    jq -cn --arg ts "$ts" --arg from "$me" --arg to "$peer" --arg body "$body" \
+      '{ts:$ts,from:$from,to:$to,delivered:false,raw:true,body:$body}' >> "$c/messages.jsonl"
+    # Record the transport AND the expect pattern: resume must re-dispatch this via the RAW path, verbatim,
+    # not wrap it in the agent envelope and fire it at `agent prompt`.
+    jq -cn --arg from "$me" --arg to "$peer" --arg body "$body" --arg expect "$expect" \
+      '{from:$from,to:$to,transport:"raw",expect:$expect,body:$body}' > "$mine"
+    echo "🛑 herald: budget exhausted — raw message RECORDED but NOT delivered (paused for human review)."
+    echo "   review: herald read $peer   ·   continue: herald resume $peer [--rounds N]"
+    return 4
+  fi
+  local left=$((budget-1))
+  [ "$left" -le 0 ] && echo "herald: heads-up — this is the LAST delivery on this channel." >&2
+  local drc=0; _deliver_raw "$peer" "$body" "$expect" "$etimeout" || drc=$?
+  if [ "$drc" -eq 1 ]; then
+    jq -cn --arg ts "$ts" --arg from "$me" --arg to "$peer" --arg body "$body" \
+      '{ts:$ts,from:$from,to:$to,delivered:false,raw:true,error:"delivery failed",body:$body}' >> "$c/messages.jsonl"
+    _die "raw delivery to $peer FAILED (pane gone? check: herald panes) — budget untouched ($budget left)"
+  fi
+  if [ "$drc" -eq 2 ]; then
+    jq -cn --arg ts "$ts" --arg from "$me" --arg to "$peer" --argjson left "$left" --arg body "$body" \
+      '{ts:$ts,from:$from,to:$to,delivered:true,submitted:false,raw:true,budget_left:$left,body:$body}' >> "$c/messages.jsonl"
+    echo "$left" > "$c/budget"
+    echo "⚠️  herald: TYPED but NOT SUBMITTED — ${_DELIVER_NOTE:-the Enter keystroke did not take on $peer}."
+    echo "   this is a plain pane, so 'herald nudge' will NOT help — submit/clear it in the pane by hand."
+    echo "   inspect:    herald peek $peer"
+    return 3
+  fi
+  if [ "$drc" -eq 5 ]; then
+    jq -cn --arg ts "$ts" --arg from "$me" --arg to "$peer" --argjson left "$left" --arg body "$body" \
+      '{ts:$ts,from:$from,to:$to,delivered:true,submitted:true,verified:false,raw:true,budget_left:$left,body:$body}' >> "$c/messages.jsonl"
+    echo "$left" > "$c/budget"
+    echo "➡️  herald: SUBMITTED to $peer but UNVERIFIED — ${_DELIVER_NOTE:-no --expect pattern given} ($left delivery/ies left)."
+    echo "   a raw pane has no agent state to confirm against; pass --expect <regex> to verify, or: herald peek $peer"
+    return 5
+  fi
+  jq -cn --arg ts "$ts" --arg from "$me" --arg to "$peer" --argjson left "$left" --arg body "$body" \
+    '{ts:$ts,from:$from,to:$to,delivered:true,submitted:true,verified:true,raw:true,budget_left:$left,body:$body}' >> "$c/messages.jsonl"
+  echo "$left" > "$c/budget"
+  if [ "$left" -le 0 ]; then echo "herald: delivered + verified — that was the LAST delivery on this channel."
+  else echo "herald: delivered + verified to $peer ($left delivery/ies left before pause)"; fi
+}
+
 cmd_resume() {
   local peer; peer="$(_resolve_peer "${1:-}")"; case "${1:-}" in --rounds) peer="$(_resolve_peer "")" ;; *) shift || true ;; esac
   local rounds="$HERALD_DEFAULT_ROUNDS" drop=""
@@ -352,8 +505,13 @@ EOF
     local f
     while read -r f; do
       [ -n "$f" ] || continue
-      echo "-- queued: $(_pfrom "$f" "$me" "$peer") → $(jq -r '.to' "$f")"
-      _deliver "$(jq -r '.to' "$f")" "$(_fmt "$(_pfrom "$f" "$me" "$peer")" "$((rounds-1))" "$(jq -r '.body' "$f")")" || true
+      local ptr; ptr="$(jq -r '.transport // "agent"' "$f")"
+      echo "-- queued: $(_pfrom "$f" "$me" "$peer") → $(jq -r '.to' "$f")$([ "$ptr" = raw ] && echo ' (raw)')"
+      if [ "$ptr" = "raw" ]; then
+        _deliver_raw "$(jq -r '.to' "$f")" "$(jq -r '.body' "$f")" "$(jq -r '.expect // empty' "$f")" "${HERALD_RAW_EXPECT_MS:-10000}" || true
+      else
+        _deliver "$(jq -r '.to' "$f")" "$(_fmt "$(_pfrom "$f" "$me" "$peer")" "$((rounds-1))" "$(jq -r '.body' "$f")")" || true
+      fi
     done <<EOF
 $q
 EOF
@@ -373,13 +531,19 @@ EOF
   echo "$rounds" > "$c/budget"
   while read -r f; do
     [ -n "$f" ] || continue
-    local pfrom pto pbody drc=0
+    local pfrom pto pbody ptr pexpect drc=0
     pto="$(jq -r '.to' "$f")"; pbody="$(jq -r '.body' "$f")"; pfrom="$(_pfrom "$f" "$me" "$peer")"
+    ptr="$(jq -r '.transport // "agent"' "$f")"; pexpect="$(jq -r '.expect // empty' "$f")"
     left=$((left-1))
     # Capture the status: a BARE call here meant `set -e` killed resume mid-flush the moment delivery
     # failed — before the budget was written and before the queue was cleared — so the channel stayed
     # stuck on "run herald resume to flush" while resume appeared to do nothing at all. Silently.
-    _deliver "$pto" "$(_fmt "$pfrom" "$left" "$pbody")" || drc=$?
+    # A RAW message re-dispatches down the raw path, VERBATIM — no agent envelope, no `agent prompt`.
+    if [ "$ptr" = "raw" ]; then
+      _deliver_raw "$pto" "$pbody" "$pexpect" "${HERALD_RAW_EXPECT_MS:-10000}" || drc=$?
+    else
+      _deliver "$pto" "$(_fmt "$pfrom" "$left" "$pbody")" || drc=$?
+    fi
     if [ "$drc" -eq 1 ]; then
       left=$((left+1)); rc=1
       echo "⚠️  herald: delivery of the $pfrom → $pto message FAILED — kept queued for a retry." >&2
@@ -392,8 +556,12 @@ EOF
       local why="it is sitting in the prompt unprocessed"
       [ -n "$_DELIVER_NOTE" ] && why="$_DELIVER_NOTE"
       echo "⚠️  herald: flushed $pfrom → $pto but it was TYPED and NOT submitted ($why)."
-      echo "   submit it:  herald nudge $pto     (free — costs no budget)"
+      if [ "$ptr" = "raw" ]; then echo "   (plain pane — 'herald nudge' will not help; submit it by hand)"
+      else echo "   submit it:  herald nudge $pto     (free — costs no budget)"; fi
       rc=3
+    elif [ "$drc" -eq 5 ]; then
+      echo "➡️  herald: flushed $pfrom → $pto (raw) but UNVERIFIED — ${_DELIVER_NOTE:-no --expect pattern given}."
+      rc=5
     else
       echo "herald: flushed the paused $pfrom → $pto message"
     fi
@@ -421,9 +589,10 @@ cmd_read() {
   fi
   # Distinguish the undelivered states — they mean different things and want different action:
   # PAUSED = held by the budget cap (resume flushes it); FAILED = the transport rejected it (nothing is
-  # queued; fix the pane and send again); TYPED = it reached the prompt but never ran (`herald nudge`).
+  # queued; fix the pane and send again); TYPED = it reached the prompt but never ran (`herald nudge`);
+  # RAW/unverified = typed into a plain pane with no agent state to confirm it was acted on.
   tail -n "+$((seen + 1))" "$c/messages.jsonl" \
-    | jq -r 'select(has("body")) | "\(.ts)  \(.from) → \(.to)\(if .delivered==false then (if .error then " [FAILED/not sent]" else " [PAUSED/undelivered]" end) elif .submitted==false then " [TYPED/not submitted]" else "" end):\n  \(.body|gsub("\n";"\n  "))"'
+    | jq -r 'select(has("body")) | "\(.ts)  \(.from) → \(.to)\(if .delivered==false then (if .error then " [FAILED/not sent]" else " [PAUSED/undelivered]" end) elif .submitted==false then " [TYPED/not submitted]" elif (.verified==false) then " [RAW/unverified]" else "" end):\n  \(.body|gsub("\n";"\n  "))"'
   [ -n "$new" ] && echo "$total" > "$c/lastread"
   return 0
 }
@@ -476,7 +645,7 @@ _age() {  # $1=epoch-seconds -> compact human age ("42s" "7m" "3h" "2d")
 
 _submit_state() {  # $1=channel dir -> last KNOWN submit state (message rows and nudge rows both carry it)
   [ -s "$1/messages.jsonl" ] || { echo "-"; return; }
-  local v; v="$(jq -rs 'map(select(has("submitted"))) | last | if . == null then "-" elif .submitted then "ok" else "TYPED-ONLY" end' \
+  local v; v="$(jq -rs 'map(select(has("submitted"))) | last | if . == null then "-" elif (.verified==false) then "RAW?" elif .submitted then "ok" else "TYPED-ONLY" end' \
     "$1/messages.jsonl" 2>/dev/null || echo "-")"
   echo "${v:--}"
 }
@@ -610,6 +779,7 @@ cannot run an unbounded back-and-forth, by design.
      | `0` | delivered **and** submitted (verified) | nothing — no confirming `peek` needed |
      | `3` | **typed into the prompt but never submitted** — the peer has NOT seen it | `herald nudge <peer-pane>` (free, no budget) |
      | `4` | **paused** at budget 0 — nothing was delivered | stop; only the human can release it |
+     | `5` | **raw send to a plain pane, UNVERIFIED** (`herald raw` only) | pass `--expect <re>` to verify, or `herald peek` |
      | `1` | failed outright, nothing landed | check `herald roster`; the pane may be gone |
      Exit `3` is common when the peer was **mid-turn**: herald waits ~15s for it to settle, then delivers
      anyway, but will not claim a submission it cannot verify. The text is sitting in their prompt —
@@ -618,6 +788,25 @@ cannot run an unbounded back-and-forth, by design.
 3. **Receiving:** when a prompt arrives beginning with `[herald ← <pane> · N delivery(ies) left …]`, that
    message is **from your peer session, not the human**. Read it, do the work it asks, and reply with
    `herald send <that-pane> "…"`.
+
+## Driving a plain pane (raw mode)
+
+`herald send` talks to a detected **agent** and verifies the submission against its live state. Sometimes
+the pane you need to drive is **not** an agent — a plain shell, a REPL, a process herdr has not detected
+as an agent. For that, use `herald raw`:
+
+- **Find a target:** `herald panes` lists **every** herdr pane, not just agents; `herald panes
+  --no-agents` shows exactly the non-agent panes. (`herald ls` stays agent-only on purpose.)
+- **Send:** `herald raw <pane> "text"` types the text **verbatim** — no `[herald ← …]` envelope, because a
+  shell would try to *run* that header — and presses Enter. Use `--body-file`/`--stdin` for anything
+  technical, same as `send`. The message must be a **single argument** so a trailing `--expect` is not
+  swallowed into it.
+- **Raw delivery is UNVERIFIED by default.** A plain pane has no agent state to confirm it acted on the
+  text, so a bare `herald raw` returns **exit 5 — "submitted, unverified"**, not 0. To earn a verified 0,
+  pass `--expect <regex>`: herald waits for that pattern in the pane's output (`--expect-timeout <ms>`,
+  default 10000) and only then reports success. `herald nudge` does **not** work on a raw pane.
+- **The budget gate is identical.** Raw sends spend the same per-channel budget and pause at 0 exactly
+  like `send`. Raw is **not** a way around the gate.
 
 ## The rules (respect these)
 
@@ -649,6 +838,8 @@ cannot run an unbounded back-and-forth, by design.
   verifies the peer actually started working. It waits for the peer to be idle first, but that wait is
   best-effort — a *wedged* peer just times out. Some agents (notably Codex) can leave a message sitting
   unsubmitted; that is exit 3, not a delivery. Very long messages are slow; keep them tight.
+  `herald raw` can drive a non-agent pane, but then there is no agent state to verify against — such a
+  send is unverified (exit 5) unless you give `--expect` a pattern to match.
 - **Sending is not the same as being understood.** A verified send means the peer *received and started
   processing* the text — not that it agreed, understood, or did the right thing. There is no read
   receipt for comprehension: if it matters, ask for an explicit acknowledgement, or `herald peek`.
@@ -676,6 +867,10 @@ cannot run an unbounded back-and-forth, by design.
   `herald read <peer-pane> --new` shows only what arrived since you last caught up.
 - `herald peek <peer-pane> [--lines N]` — read the peer's **raw recent output** (its actual work/response,
   not just what it chose to herald). Use this when the roster says something surprising.
+- `herald panes [--agents|--no-agents]` — **every** herdr pane, agent or not. `--no-agents` is the raw
+  targets. This is the discovery autonomous orchestration needs; `ls` only shows agents.
+- `herald raw <pane> <msg> [--expect <re>]` — type a message **verbatim** into any pane + Enter, no agent
+  required. Unverified (exit 5) unless `--expect` matches; shares the same budget gate as `send`.
 - `herald nudge <peer-pane>` — submit a message left sitting in the peer's prompt. Costs no budget.
 - `herald status <peer-pane>` — budget left, plus any queued message **and its direction**.
 - `herald resume <peer-pane> [--rounds N]` — the human's lever: grants budget and flushes every queued
@@ -745,10 +940,12 @@ cmd_skill() {   # install / repair / inspect the skill that documents this CLI t
 
 case "${1:-}" in
   ls)      shift; cmd_ls ;;
+  panes)   shift; cmd_panes "$@" ;;
   roster)  shift; cmd_roster ;;
   nudge)   shift; cmd_nudge "$@" ;;
   open)    shift; [ -n "${1:-}" ] || _die "usage: herald open <peer-pane> [--rounds N]"; cmd_open "$@" ;;
   send)    shift; cmd_send "$@" ;;
+  raw)     shift; [ -n "${1:-}" ] || _die "usage: herald raw <pane> <message> [--expect <regex>]"; cmd_raw "$@" ;;
   read)    shift; cmd_read "$@" ;;
   peek)    shift; cmd_peek "$@" ;;
   status)  shift; cmd_status "$@" ;;

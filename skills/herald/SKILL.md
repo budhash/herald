@@ -28,6 +28,7 @@ cannot run an unbounded back-and-forth, by design.
      | `0` | delivered **and** submitted (verified) | nothing — no confirming `peek` needed |
      | `3` | **typed into the prompt but never submitted** — the peer has NOT seen it | `herald nudge <peer-pane>` (free, no budget) |
      | `4` | **paused** at budget 0 — nothing was delivered | stop; only the human can release it |
+     | `5` | **raw send to a plain pane, UNVERIFIED** (`herald raw` only) | pass `--expect <re>` to verify, or `herald peek` |
      | `1` | failed outright, nothing landed | check `herald roster`; the pane may be gone |
      Exit `3` is common when the peer was **mid-turn**: herald waits ~15s for it to settle, then delivers
      anyway, but will not claim a submission it cannot verify. The text is sitting in their prompt —
@@ -36,6 +37,25 @@ cannot run an unbounded back-and-forth, by design.
 3. **Receiving:** when a prompt arrives beginning with `[herald ← <pane> · N delivery(ies) left …]`, that
    message is **from your peer session, not the human**. Read it, do the work it asks, and reply with
    `herald send <that-pane> "…"`.
+
+## Driving a plain pane (raw mode)
+
+`herald send` talks to a detected **agent** and verifies the submission against its live state. Sometimes
+the pane you need to drive is **not** an agent — a plain shell, a REPL, a process herdr has not detected
+as an agent. For that, use `herald raw`:
+
+- **Find a target:** `herald panes` lists **every** herdr pane, not just agents; `herald panes
+  --no-agents` shows exactly the non-agent panes. (`herald ls` stays agent-only on purpose.)
+- **Send:** `herald raw <pane> "text"` types the text **verbatim** — no `[herald ← …]` envelope, because a
+  shell would try to *run* that header — and presses Enter. Use `--body-file`/`--stdin` for anything
+  technical, same as `send`. The message must be a **single argument** so a trailing `--expect` is not
+  swallowed into it.
+- **Raw delivery is UNVERIFIED by default.** A plain pane has no agent state to confirm it acted on the
+  text, so a bare `herald raw` returns **exit 5 — "submitted, unverified"**, not 0. To earn a verified 0,
+  pass `--expect <regex>`: herald waits for that pattern in the pane's output (`--expect-timeout <ms>`,
+  default 10000) and only then reports success. `herald nudge` does **not** work on a raw pane.
+- **The budget gate is identical.** Raw sends spend the same per-channel budget and pause at 0 exactly
+  like `send`. Raw is **not** a way around the gate.
 
 ## The rules (respect these)
 
@@ -67,6 +87,8 @@ cannot run an unbounded back-and-forth, by design.
   verifies the peer actually started working. It waits for the peer to be idle first, but that wait is
   best-effort — a *wedged* peer just times out. Some agents (notably Codex) can leave a message sitting
   unsubmitted; that is exit 3, not a delivery. Very long messages are slow; keep them tight.
+  `herald raw` can drive a non-agent pane, but then there is no agent state to verify against — such a
+  send is unverified (exit 5) unless you give `--expect` a pattern to match.
 - **Sending is not the same as being understood.** A verified send means the peer *received and started
   processing* the text — not that it agreed, understood, or did the right thing. There is no read
   receipt for comprehension: if it matters, ask for an explicit acknowledgement, or `herald peek`.
@@ -94,6 +116,10 @@ cannot run an unbounded back-and-forth, by design.
   `herald read <peer-pane> --new` shows only what arrived since you last caught up.
 - `herald peek <peer-pane> [--lines N]` — read the peer's **raw recent output** (its actual work/response,
   not just what it chose to herald). Use this when the roster says something surprising.
+- `herald panes [--agents|--no-agents]` — **every** herdr pane, agent or not. `--no-agents` is the raw
+  targets. This is the discovery autonomous orchestration needs; `ls` only shows agents.
+- `herald raw <pane> <msg> [--expect <re>]` — type a message **verbatim** into any pane + Enter, no agent
+  required. Unverified (exit 5) unless `--expect` matches; shares the same budget gate as `send`.
 - `herald nudge <peer-pane>` — submit a message left sitting in the peer's prompt. Costs no budget.
 - `herald status <peer-pane>` — budget left, plus any queued message **and its direction**.
 - `herald resume <peer-pane> [--rounds N]` — the human's lever: grants budget and flushes every queued

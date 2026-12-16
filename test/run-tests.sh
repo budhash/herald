@@ -306,7 +306,9 @@ test_herald_resume_guards() {
   assert_eq 0 "$(env $OK "$HERALD" status session-b 2>&1 | grep -c 'pending:' || true)" "--drop clears the queue"
   # identity: a channel is keyed by BOTH panes, so an undetectable pane id must say THAT, not "open one first"
   printf '#!/usr/bin/env bash\nexit 1\n' > "$fake/herdr"; chmod +x "$fake/herdr"
-  assert_contains "$(PATH="$fake:$PATH" HERALD_STATE=$d "$HERALD" resume session-b 2>&1 || true)" \
+  # HERALD_ME= so an ambient value (e.g. when the suite is run from inside a real herdr pane) cannot
+  # short-circuit detection — this case is specifically about herdr being unable to report the pane id.
+  assert_contains "$(PATH="$fake:$PATH" HERALD_STATE=$d HERALD_ME= "$HERALD" resume session-b 2>&1 || true)" \
     "cannot detect my herdr pane id" "an undetectable pane id names the real cause"
   rm -rf "$d" "$fake"
 }
@@ -517,6 +519,100 @@ test_works_without_herdr() {
   assert_contains "$(env -i PATH="$bin" HOME="$bin" "$PWD/$HERALD" ls 2>&1)" "needs 'herdr'" \
     "a transport verb still demands herdr"
   rm -rf "$bin"
+}
+
+test_herald_raw_mode() {
+  _section_header "herald raw — drives ANY pane verbatim; unverified (exit 5) unless --expect matches"
+  local d; d="$(mktemp -d "${TMPDIR:-/tmp}/herald-raw-XXXXXX")"
+  local OK="HERALD_STATE=$d HERALD_ME=session-a HERALD_STUB_HERDR=1"
+  local FAIL="HERALD_STATE=$d HERALD_ME=session-a HERALD_STUB_HERDR=fail"
+  local STALL="HERALD_STATE=$d HERALD_ME=session-a HERALD_STUB_HERDR=stalled"
+  # shellcheck disable=SC2086
+  env $OK "$HERALD" open shell-pane --rounds 9 >/dev/null 2>&1
+  # a bare raw send reaches the pane but cannot be verified: honest exit 5, NOT a green 0
+  local out rc=0; out=$(env $OK "$HERALD" raw shell-pane 'ls -la' 2>&1) || rc=$?
+  assert_eq 5 "$rc" "a raw send with no --expect exits 5 (submitted, unverified)"
+  assert_contains "$out" "UNVERIFIED" "…and says so"
+  assert_contains "$(env $OK "$HERALD" read shell-pane 2>&1)" "RAW/unverified" "read labels the unverified raw message"
+  # the text landed, so budget IS spent (a re-send would append to the pane)
+  assert_contains "$(env $OK "$HERALD" status shell-pane 2>&1)" "8 delivery" "a raw send spends budget (text landed)"
+  # --expect earns a real verified 0
+  assert_ok env $OK "$HERALD" raw shell-pane 'echo hi' --expect 'hi' "a raw send with --expect that matches exits 0"
+  assert_contains "$(env $OK "$HERALD" raw shell-pane 'echo hi' --expect 'hi' 2>&1 || true)" "verified" "…and reports it verified"
+  # a dead pane is a hard failure that spends no budget
+  assert_fail env $FAIL "$HERALD" raw shell-pane 'into the void' "a raw send to a dead pane exits nonzero"
+  assert_contains "$(env $FAIL "$HERALD" raw shell-pane 'into the void' 2>&1 || true)" "budget untouched" "…and does not spend budget"
+  # an Enter that does not take is typed-but-not-submitted (exit 3), and nudge is NOT the fix for a raw pane
+  assert_fail env $STALL "$HERALD" raw shell-pane 'stuck' "a raw send whose Enter stalls exits nonzero"
+  assert_contains "$(env $STALL "$HERALD" raw shell-pane 'stuck' 2>&1 || true)" "nudge' will NOT help" "…and says nudge will not help a plain pane"
+  # the message is one argument; --body-file/--stdin carry shell-unsafe text verbatim
+  printf 'x=`id`\n' > "$d/b.txt"
+  env $OK "$HERALD" raw shell-pane --body-file "$d/b.txt" >/dev/null 2>&1 || true
+  assert_contains "$(env $OK "$HERALD" read shell-pane 2>&1)" 'x=`id`' "--body-file carries backticks verbatim"
+  # DRYRUN raw is a rehearsal: it previews the delivery and must mutate NOTHING — not even auto-open a
+  # channel to a fresh pane (the delivery output revealed send does; raw deliberately does not).
+  local dry; dry=$(env HERALD_STATE=$d HERALD_ME=session-a HERALD_DRYRUN=1 "$HERALD" raw brand-new-pane 'peek' 2>&1)
+  assert_contains "$dry" "DRYRUN raw" "DRYRUN raw previews the delivery"
+  assert_fail test -e "$d"/*brand-new-pane* "DRYRUN raw to a fresh pane creates NO channel state"
+  rm -rf "$d"
+}
+
+test_herald_raw_budget_gate() {
+  _section_header "herald raw — the budget gate is identical to send: pauses at 0, resume flushes it RAW (live-found)"
+  local d; d="$(mktemp -d "${TMPDIR:-/tmp}/herald-rawg-XXXXXX")"
+  local E="HERALD_STATE=$d HERALD_ME=session-a HERALD_STUB_HERDR=1"
+  # shellcheck disable=SC2086
+  env $E "$HERALD" open shell-pane --rounds 1 >/dev/null 2>&1
+  env $E "$HERALD" raw shell-pane 'burn' >/dev/null 2>&1 || true   # spends the 1 delivery (exit 5)
+  # at budget 0 the FIRST raw send is the pause itself — recorded, queued, exit 4 with "budget exhausted"
+  local pout prc=0; pout=$(env $E "$HERALD" raw shell-pane 'queued' 2>&1) || prc=$?
+  assert_eq 4 "$prc" "an at-zero raw send pauses (exit 4)"
+  assert_contains "$pout" "budget exhausted" "…and says the budget is exhausted"
+  # a SECOND at-zero send is refused by the per-author queue guard (shared with send), not queued twice
+  assert_contains "$(env $E "$HERALD" raw shell-pane 'again' 2>&1 || true)" "refusing to queue or send another" "a second at-zero raw send is refused"
+  # THE thing that would silently break: resume must re-dispatch the queued RAW message down the RAW path,
+  # verbatim — NOT wrap it in the agent envelope and fire it at `agent prompt`. The queue file records the
+  # transport so resume knows. A verified-looking flush here would be a lie for a plain pane.
+  local out; out=$(env $E "$HERALD" resume shell-pane --rounds 3 2>&1 || true)   # resume returns 5 on a raw flush
+  assert_contains "$out" "UNVERIFIED" "resume flushes the queued raw message down the raw path (still unverified)"
+  assert_eq 0 "$(env $E "$HERALD" status shell-pane 2>&1 | grep -c 'pending:' || true)" "the queue clears after a raw flush"
+  rm -rf "$d"
+}
+
+test_herald_panes_discovery() {
+  _section_header "herald panes — lists EVERY pane (agent or not); --no-agents is the raw targets (new)"
+  local d fake; d="$(mktemp -d "${TMPDIR:-/tmp}/herald-pan-XXXXXX")"; fake="$(mktemp -d "${TMPDIR:-/tmp}/fakepane-XXXXXX")"
+  # a non-agent pane has NO `.agent` field and agent_status "unknown"; an agent pane carries both.
+  cat > "$fake/herdr" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "pane list") cat <<'JSON'
+{"result":{"panes":[
+  {"pane_id":"w1:p1","agent":"claude","agent_status":"idle","foreground_cwd":"/work/a"},
+  {"pane_id":"w1:p9","agent_status":"unknown","foreground_cwd":"/work/shell"}
+]}}
+JSON
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+  chmod +x "$fake/herdr"
+  local E="HERALD_STATE=$d HERALD_ME=session-a"
+  local all; all=$(PATH="$fake:$PATH" env $E "$HERALD" panes 2>&1)
+  assert_contains "$all" "w1:p1" "panes lists the agent pane"
+  assert_contains "$all" "w1:p9" "panes lists the NON-agent pane (ls would not)"
+  assert_contains "$all" "claude" "the agent column names the agent"
+  # --no-agents is exactly the raw targets autonomous mode drives
+  local raw; raw=$(PATH="$fake:$PATH" env $E "$HERALD" panes --no-agents 2>&1)
+  assert_contains "$raw" "w1:p9" "--no-agents shows the plain pane"
+  assert_eq 0 "$(printf '%s\n' "$raw" | grep -c 'w1:p1' || true)" "--no-agents hides the agent pane"
+  # --agents is the complement
+  local ag; ag=$(PATH="$fake:$PATH" env $E "$HERALD" panes --agents 2>&1)
+  assert_contains "$ag" "w1:p1" "--agents shows the agent pane"
+  assert_eq 0 "$(printf '%s\n' "$ag" | grep -c 'w1:p9' || true)" "--agents hides the plain pane"
+  # like ls, panes must NEVER die when herdr is unreachable — it means "nothing to show"
+  assert_ok env HERALD_STATE=$d HERALD_ME=session-a HERALD_STUB_HERDR=1 "$HERALD" panes "panes survives an unreachable herdr"
+  rm -rf "$d" "$fake"
 }
 
 test_no_stale_framing() {
